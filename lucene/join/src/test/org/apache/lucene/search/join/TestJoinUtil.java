@@ -33,6 +33,8 @@ import java.util.Random;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import org.apache.lucene.document.Document;
 import org.apache.lucene.document.DoubleDocValuesField;
 import org.apache.lucene.document.DoublePoint;
@@ -67,8 +69,10 @@ import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.CollectorManager;
+import org.apache.lucene.search.ConstantScoreQuery;
 import org.apache.lucene.search.DocIdSetIterator;
 import org.apache.lucene.search.Explanation;
+import org.apache.lucene.search.FieldDoc;
 import org.apache.lucene.search.FieldExistsQuery;
 import org.apache.lucene.search.FilterScorer;
 import org.apache.lucene.search.IndexSearcher;
@@ -82,6 +86,7 @@ import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.Scorer;
 import org.apache.lucene.search.ScorerSupplier;
 import org.apache.lucene.search.SimpleCollector;
+import org.apache.lucene.search.Sort;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
 import org.apache.lucene.search.TopScoreDocCollectorManager;
@@ -91,6 +96,7 @@ import org.apache.lucene.store.Directory;
 import org.apache.lucene.tests.analysis.MockAnalyzer;
 import org.apache.lucene.tests.analysis.MockTokenizer;
 import org.apache.lucene.tests.index.RandomIndexWriter;
+import org.apache.lucene.tests.search.FixedBitSetCollector;
 import org.apache.lucene.tests.search.QueryUtils;
 import org.apache.lucene.tests.util.LuceneTestCase;
 import org.apache.lucene.tests.util.TestUtil;
@@ -98,6 +104,7 @@ import org.apache.lucene.util.BitSet;
 import org.apache.lucene.util.BitSetIterator;
 import org.apache.lucene.util.BytesRef;
 import org.apache.lucene.util.FixedBitSet;
+import org.apache.lucene.util.NamedThreadFactory;
 import org.apache.lucene.util.packed.PackedInts;
 
 public class TestJoinUtil extends LuceneTestCase {
@@ -229,8 +236,7 @@ public class TestJoinUtil extends LuceneTestCase {
         new RandomIndexWriter(
             random(),
             dir,
-            newIndexWriterConfig(new MockAnalyzer(random()))
-                .setMergePolicy(NoMergePolicy.INSTANCE));
+            newIndexWriterConfig(new MockAnalyzer(random()), NoMergePolicy.INSTANCE));
 
     // 0
     Document doc = new Document();
@@ -283,7 +289,7 @@ public class TestJoinUtil extends LuceneTestCase {
     doc.add(new SortedDocValuesField(joinField, new BytesRef("2")));
     w.addDocument(doc);
 
-    IndexSearcher indexSearcher = new IndexSearcher(w.getReader());
+    IndexSearcher indexSearcher = newSearcher(w.getReader());
     w.close();
 
     IndexReader r = indexSearcher.getIndexReader();
@@ -342,9 +348,7 @@ public class TestJoinUtil extends LuceneTestCase {
     Directory dir = newDirectory();
     IndexWriter w =
         new IndexWriter(
-            dir,
-            newIndexWriterConfig(new MockAnalyzer(random()))
-                .setMergePolicy(NoMergePolicy.INSTANCE));
+            dir, newIndexWriterConfig(new MockAnalyzer(random()), NoMergePolicy.INSTANCE));
 
     // 0
     Document doc = new Document();
@@ -398,7 +402,7 @@ public class TestJoinUtil extends LuceneTestCase {
     w.addDocument(doc);
 
     IndexReader r = DirectoryReader.open(w);
-    IndexSearcher indexSearcher = new IndexSearcher(r);
+    IndexSearcher indexSearcher = newSearcher(r);
     SortedDocValues[] values = new SortedDocValues[r.leaves().size()];
     for (int i = 0; i < values.length; i++) {
       LeafReader leafReader = r.leaves().get(i).reader();
@@ -435,7 +439,8 @@ public class TestJoinUtil extends LuceneTestCase {
   }
 
   public void testRandomOrdinalsJoin() throws Exception {
-    IndexIterationContext context = createContext(128, false, true);
+    int nDocs = atLeast(100);
+    IndexIterationContext context = createContext(nDocs, false, true);
     int searchIters = atLeast(1);
     IndexSearcher indexSearcher = context.searcher;
     for (int i = 0; i < searchIters; i++) {
@@ -493,7 +498,7 @@ public class TestJoinUtil extends LuceneTestCase {
           indexSearcher.search(
               joinQuery,
               new MultiCollectorManager(
-                  new BitSetCollectorManager(indexSearcher.getIndexReader().maxDoc()),
+                  FixedBitSetCollector.createManager(indexSearcher.getIndexReader().maxDoc()),
                   new TopScoreDocCollectorManager(10, null, Integer.MAX_VALUE)));
       final BitSet actualResult = (BitSet) searchResults[0];
       assertBitSet(expectedResult, actualResult, indexSearcher);
@@ -502,6 +507,76 @@ public class TestJoinUtil extends LuceneTestCase {
       assertTopDocs(expectedTopDocs, actualTopDocs, scoreMode, indexSearcher, joinQuery);
     }
     context.close();
+  }
+
+  public void testGlobalOrdinalsJoinWithSegmentPartitions() throws Exception {
+    // Sometimes use more keys than one block of the collector's per-block locks.
+    final int numKeys;
+    final int docsPerKey;
+    if (random().nextInt(4) == 0) {
+      numKeys = TestUtil.nextInt(random(), 4097, 9000);
+      docsPerKey = TestUtil.nextInt(random(), 2, 3);
+    } else {
+      numKeys = TestUtil.nextInt(random(), 1, 64);
+      docsPerKey = TestUtil.nextInt(random(), 16, 128);
+    }
+    final int numDocs = numKeys * docsPerKey;
+    final int numPartitions = TestUtil.nextInt(random(), 2, 6);
+    try (Directory dir = newDirectory();
+        IndexWriter w =
+            new IndexWriter(dir, newIndexWriterConfig().setMergePolicy(newLogMergePolicy()))) {
+      for (int i = 0; i < numDocs; i++) {
+        w.addDocument(
+            List.of(
+                new SortedDocValuesField("key", new BytesRef(Integer.toString(i % numKeys))),
+                new NumericDocValuesField("score", TestUtil.nextInt(random(), 1, 1000))));
+      }
+      w.forceMerge(1);
+      ExecutorService executor =
+          Executors.newFixedThreadPool(4, new NamedThreadFactory("TestJoinUtil"));
+      try (DirectoryReader reader = DirectoryReader.open(w)) {
+        assertEquals(1, reader.leaves().size());
+        // Partitions of the single segment, searched concurrently.
+        IndexSearcher concurrent =
+            new IndexSearcher(reader, executor) {
+              @Override
+              protected LeafSlice[] slices(List<LeafReaderContext> leaves) {
+                return IndexSearcher.slices(
+                    leaves, (numDocs + numPartitions - 1) / numPartitions, 1, true);
+              }
+            };
+        assertTrue(concurrent.getSlices().length > 1);
+        IndexSearcher sequential = new IndexSearcher(reader);
+        Query from = numericDocValuesScoreQuery("score");
+        Query to = MatchAllDocsQuery.INSTANCE;
+        for (ScoreMode mode : ScoreMode.values()) {
+          // Exact occurrence bounds: every key must be counted exactly docsPerKey times.
+          for (int min : new int[] {0, docsPerKey}) {
+            int max = min == 0 ? Integer.MAX_VALUE : docsPerKey;
+            Query expectedJoin =
+                JoinUtil.createJoinQuery("key", from, to, sequential, mode, null, min, max);
+            Query actualJoin =
+                JoinUtil.createJoinQuery("key", from, to, concurrent, mode, null, min, max);
+            TopDocs expected = sequential.search(expectedJoin, numDocs, Sort.INDEXORDER, true);
+            TopDocs actual = concurrent.search(actualJoin, numDocs, Sort.INDEXORDER, true);
+            assertEquals(numDocs, expected.scoreDocs.length);
+            assertEquals(mode + " min=" + min, numDocs, actual.scoreDocs.length);
+            for (int i = 0; i < numDocs; i++) {
+              assertEquals(expected.scoreDocs[i].doc, actual.scoreDocs[i].doc);
+              if (mode != ScoreMode.None) {
+                assertEquals(
+                    mode + " min=" + min,
+                    ((FieldDoc) expected.scoreDocs[i]).score,
+                    ((FieldDoc) actual.scoreDocs[i]).score,
+                    0f);
+              }
+            }
+          }
+        }
+      } finally {
+        TestUtil.shutdownExecutorService(executor);
+      }
+    }
   }
 
   public void testMinMaxScore() throws Exception {
@@ -772,6 +847,53 @@ public class TestJoinUtil extends LuceneTestCase {
     reader.close();
     w.close();
     dir.close();
+  }
+
+  /**
+   * ScoreMode.None with min/max filtering scores a match as 1, same as the unfiltered None join.
+   */
+  public void testScoreModeNoneWithMinMaxScoresConstant() throws Exception {
+    Directory dir = newDirectory();
+    IndexWriter w =
+        new IndexWriter(
+            dir, newIndexWriterConfig(new MockAnalyzer(random()), NoMergePolicy.INSTANCE));
+    // Parent "a" is referred to by two children, parent "b" by one. Two segments, so the join
+    // goes through the ordinal map.
+    addJoinDoc(w, "a", "to");
+    addJoinDoc(w, "a", "from");
+    w.commit();
+    addJoinDoc(w, "a", "from");
+    addJoinDoc(w, "b", "to");
+    addJoinDoc(w, "b", "from");
+    w.commit();
+
+    DirectoryReader reader = DirectoryReader.open(w);
+    w.close();
+    IndexSearcher searcher = newSearcher(reader);
+    SortedDocValues[] values = new SortedDocValues[reader.leaves().size()];
+    for (int i = 0; i < values.length; i++) {
+      values[i] = DocValues.getSorted(reader.leaves().get(i).reader(), "join");
+    }
+    OrdinalMap ordinalMap = OrdinalMap.build(null, values, PackedInts.DEFAULT);
+    Query fromQuery = new TermQuery(new Term("type", "from"));
+    Query toQuery = new TermQuery(new Term("type", "to"));
+    Query joinQuery =
+        JoinUtil.createJoinQuery(
+            "join", fromQuery, toQuery, searcher, ScoreMode.None, ordinalMap, 2, Integer.MAX_VALUE);
+    TopDocs result = searcher.search(joinQuery, 10);
+    assertEquals(1, result.totalHits.value());
+    assertEquals(1f, result.scoreDocs[0].score, 0f);
+    checkBoost(joinQuery, searcher);
+
+    reader.close();
+    dir.close();
+  }
+
+  private static void addJoinDoc(IndexWriter w, String joinValue, String type) throws IOException {
+    Document doc = new Document();
+    doc.add(new StringField("type", type, Field.Store.NO));
+    doc.add(new SortedDocValuesField("join", new BytesRef(joinValue)));
+    w.addDocument(doc);
   }
 
   // TermsWithScoreCollector.MV.Avg forgets to grow beyond
@@ -1583,7 +1705,7 @@ public class TestJoinUtil extends LuceneTestCase {
             indexSearcher.search(
                 joinQuery,
                 new MultiCollectorManager(
-                    new BitSetCollectorManager(indexSearcher.getIndexReader().maxDoc()),
+                    FixedBitSetCollector.createManager(indexSearcher.getIndexReader().maxDoc()),
                     new TopScoreDocCollectorManager(10, null, Integer.MAX_VALUE)));
         // Asserting bit set...
         assertBitSet(expectedResult, (BitSet) searchResults[0], indexSearcher);
@@ -1950,17 +2072,16 @@ public class TestJoinUtil extends LuceneTestCase {
       hitsToJoinScores = context.toHitsToJoinScore.get(queryValue);
     }
     List<Map.Entry<Integer, JoinScore>> hits = new ArrayList<>(hitsToJoinScores.entrySet());
-    hits.sort(
-        (hit1, hit2) -> {
-          float score1 = hit1.getValue().score(scoreMode);
-          float score2 = hit2.getValue().score(scoreMode);
+    hits.sort((hit1, hit2) -> {
+      float score1 = hit1.getValue().score(scoreMode);
+      float score2 = hit2.getValue().score(scoreMode);
 
-          int cmp = Float.compare(score2, score1);
-          if (cmp != 0) {
-            return cmp;
-          }
-          return hit1.getKey() - hit2.getKey();
-        });
+      int cmp = Float.compare(score2, score1);
+      if (cmp != 0) {
+        return cmp;
+      }
+      return hit1.getKey() - hit2.getKey();
+    });
     ScoreDoc[] scoreDocs = new ScoreDoc[Math.min(10, hits.size())];
     for (int i = 0; i < scoreDocs.length; i++) {
       Map.Entry<Integer, JoinScore> hit = hits.get(i);
@@ -2080,31 +2201,6 @@ public class TestJoinUtil extends LuceneTestCase {
     }
   }
 
-  private static class BitSetCollector extends SimpleCollector {
-
-    private final BitSet bitSet;
-    private int docBase;
-
-    private BitSetCollector(BitSet bitSet) {
-      this.bitSet = bitSet;
-    }
-
-    @Override
-    public void collect(int doc) throws IOException {
-      bitSet.set(docBase + doc);
-    }
-
-    @Override
-    protected void doSetNextReader(LeafReaderContext context) throws IOException {
-      docBase = context.docBase;
-    }
-
-    @Override
-    public org.apache.lucene.search.ScoreMode scoreMode() {
-      return org.apache.lucene.search.ScoreMode.COMPLETE_NO_SCORES;
-    }
-  }
-
   private abstract static class JoinValueCollector extends SimpleCollector {
     final Map<BytesRef, JoinScore> localMap = new HashMap<>();
     final String fromField;
@@ -2133,8 +2229,12 @@ public class TestJoinUtil extends LuceneTestCase {
               entry.getKey(),
               entry.getValue(),
               (existing, src) -> {
-                if (src.minScore < existing.minScore) existing.minScore = src.minScore;
-                if (src.maxScore > existing.maxScore) existing.maxScore = src.maxScore;
+                if (src.minScore < existing.minScore) {
+                  existing.minScore = src.minScore;
+                }
+                if (src.maxScore > existing.maxScore) {
+                  existing.maxScore = src.maxScore;
+                }
                 existing.total += src.total;
                 existing.count += src.count;
                 return existing;
@@ -2251,27 +2351,117 @@ public class TestJoinUtil extends LuceneTestCase {
     }
   }
 
-  private static class BitSetCollectorManager
-      implements CollectorManager<BitSetCollector, FixedBitSet> {
-
-    private final int maxDoc;
-
-    BitSetCollectorManager(int maxDoc) {
-      this.maxDoc = maxDoc;
-    }
-
-    @Override
-    public BitSetCollector newCollector() {
-      return new BitSetCollector(new FixedBitSet(maxDoc));
-    }
-
-    @Override
-    public FixedBitSet reduce(Collection<BitSetCollector> collectors) {
-      FixedBitSet result = new FixedBitSet(maxDoc);
-      for (BitSetCollector c : collectors) {
-        result.or((FixedBitSet) c.bitSet);
+  /**
+   * Numeric joins collect join values concurrently across slices; make sure that many distinct
+   * values collected from many slices with an executor yield the same result as sequential
+   * collection.
+   */
+  public void testNumericJoinConcurrentCollection() throws Exception {
+    final int numValues = atLeast(2000);
+    final int numFromDocs = numValues * 4;
+    try (Directory dir = newDirectory();
+        IndexWriter w =
+            new IndexWriter(
+                dir, newIndexWriterConfig(new MockAnalyzer(random()), NoMergePolicy.INSTANCE))) {
+      for (int i = 0; i < numFromDocs; i++) {
+        long value = i % numValues;
+        Document doc = new Document();
+        doc.add(new NumericDocValuesField("from", value));
+        doc.add(new SortedNumericDocValuesField("fromMV", value));
+        doc.add(new SortedNumericDocValuesField("fromMV", value + numValues));
+        doc.add(new TextField("body", "a ".repeat(1 + random().nextInt(5)), Field.Store.NO));
+        w.addDocument(doc);
+        if (i % 500 == 499) {
+          w.flush();
+        }
       }
-      return result;
+      for (long value = 0; value < 2L * numValues; value++) {
+        Document doc = new Document();
+        doc.add(new LongPoint("to", value));
+        w.addDocument(doc);
+      }
+      w.commit();
+
+      ExecutorService executor =
+          Executors.newFixedThreadPool(4, new NamedThreadFactory("TestJoinUtil"));
+      try (DirectoryReader reader = DirectoryReader.open(dir)) {
+        IndexSearcher sequential = new IndexSearcher(reader);
+        IndexSearcher concurrent = new IndexSearcher(reader, executor);
+        Query fromQuery = new TermQuery(new Term("body", "a"));
+        for (boolean mv : new boolean[] {false, true}) {
+          String fromField = mv ? "fromMV" : "from";
+          for (ScoreMode scoreMode : ScoreMode.values()) {
+            Query expectedQuery =
+                JoinUtil.createJoinQuery(
+                    fromField, mv, "to", Long.class, fromQuery, sequential, scoreMode);
+            Query actualQuery =
+                JoinUtil.createJoinQuery(
+                    fromField, mv, "to", Long.class, fromQuery, concurrent, scoreMode);
+            assertEquals(expectedQuery, actualQuery);
+          }
+        }
+      } finally {
+        TestUtil.shutdownExecutorService(executor);
+      }
+    }
+  }
+
+  public void testTermsJoinConcurrentScorePrecision() throws Exception {
+    final float score = 0.1f;
+    // 13 equal scores show premature rounding: converting each slice's partial sum
+    // to float before averaging changes the result.
+    final int splitCount = 13;
+    try (Directory dir = newDirectory()) {
+      try (IndexWriter w =
+          new IndexWriter(
+              dir, newIndexWriterConfig(NoMergePolicy.INSTANCE).setMaxBufferedDocs(1000))) {
+        Document from = new Document();
+        from.add(new SortedDocValuesField("from", new BytesRef("split")));
+        w.addDocument(from);
+        from = new Document();
+        from.add(new SortedDocValuesField("from", new BytesRef("expected")));
+        w.addDocument(from);
+        w.flush();
+
+        from = new Document();
+        from.add(new SortedDocValuesField("from", new BytesRef("split")));
+        for (int i = 1; i < splitCount; i++) {
+          w.addDocument(from);
+        }
+        Document to = new Document();
+        to.add(new StringField("to", "expected", Field.Store.YES));
+        w.addDocument(to);
+        to = new Document();
+        to.add(new StringField("to", "split", Field.Store.YES));
+        w.addDocument(to);
+        w.commit();
+
+        ExecutorService executor =
+            Executors.newFixedThreadPool(2, new NamedThreadFactory("TestJoinUtil"));
+        try (DirectoryReader reader = DirectoryReader.open(dir)) {
+          IndexSearcher searcher =
+              new IndexSearcher(reader, executor) {
+                @Override
+                protected LeafSlice[] slices(List<LeafReaderContext> leaves) {
+                  return IndexSearcher.slices(leaves, Integer.MAX_VALUE, 1, false);
+                }
+              };
+          assertEquals(2, searcher.getSlices().length);
+
+          Query fromQuery =
+              new BoostQuery(new ConstantScoreQuery(new FieldExistsQuery("from")), score);
+          Query joinQuery =
+              JoinUtil.createJoinQuery("from", false, "to", fromQuery, searcher, ScoreMode.Avg);
+          TopDocs topDocs = searcher.search(joinQuery, 1);
+          assertEquals(2, topDocs.totalHits.value());
+          assertEquals(splitCount + 1, topDocs.scoreDocs[0].doc);
+          assertEquals(
+              "expected", searcher.storedFields().document(topDocs.scoreDocs[0].doc).get("to"));
+          assertEquals(score, topDocs.scoreDocs[0].score, 0f);
+        } finally {
+          TestUtil.shutdownExecutorService(executor);
+        }
+      }
     }
   }
 }

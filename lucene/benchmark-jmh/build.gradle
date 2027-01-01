@@ -21,6 +21,7 @@ dependencies {
   moduleImplementation project(':lucene:core')
   moduleImplementation project(':lucene:expressions')
   moduleImplementation project(':lucene:join')
+  moduleImplementation project(':lucene:misc')
   moduleImplementation project(':lucene:sandbox')
   moduleTestImplementation project(':lucene:test-framework')
 
@@ -28,13 +29,11 @@ dependencies {
   annotationProcessor deps.jmh.annprocess
 }
 
-
 // Exclude JMH-generated files and certain classes that require incubating classes
 // from forbiddenapis validation.
 tasks.named("forbiddenApisMain").configure {
   patternSet.exclude(["**/jmh_generated/**"])
 }
-
 
 // Skip certain infrastructure tasks that we can't use or don't care about.
 tasks.matching {
@@ -46,7 +45,6 @@ tasks.matching {
 }.configureEach {
   it.enabled = false
 }
-
 
 // Assemble benchmark JAR and its dependencies here.
 File dependenciesDir = project.layout.buildDirectory.dir("benchmarks").get().asFile
@@ -69,10 +67,12 @@ tasks.named("jar").configure {
   manifest {
     attributes([
       "Main-Class": "org.apache.lucene.benchmark.jmh.Main",
-      "Class-Path": new Object () {
+      "Class-Path": new Object() {
         @Override
         String toString() {
-          return configurations.runtimeClasspath.collect { f -> f.name }.join(" ")
+          return configurations.runtimeClasspath.collect { f ->
+            f.name
+          }.join(" ")
         }
       }
     ])

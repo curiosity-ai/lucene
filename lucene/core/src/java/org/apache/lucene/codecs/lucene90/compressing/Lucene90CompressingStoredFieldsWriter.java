@@ -37,11 +37,13 @@ import org.apache.lucene.index.SegmentInfo;
 import org.apache.lucene.index.StoredFieldDataInput;
 import org.apache.lucene.store.ByteBuffersDataInput;
 import org.apache.lucene.store.ByteBuffersDataOutput;
+import org.apache.lucene.store.DataAccessHint;
 import org.apache.lucene.store.DataOutput;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexInput;
 import org.apache.lucene.store.IndexOutput;
+import org.apache.lucene.store.NoReuseHint;
 import org.apache.lucene.util.ArrayUtil;
 import org.apache.lucene.util.BitUtil;
 import org.apache.lucene.util.BytesRef;
@@ -135,7 +137,8 @@ public final class Lucene90CompressingStoredFieldsWriter extends StoredFieldsWri
 
       fieldsStream =
           directory.createOutput(
-              IndexFileNames.segmentFileName(segment, segmentSuffix, FIELDS_EXTENSION), context);
+              IndexFileNames.segmentFileName(segment, segmentSuffix, FIELDS_EXTENSION),
+              context.union(DataAccessHint.SEQUENTIAL, NoReuseHint.INSTANCE));
       CodecUtil.writeIndexHeader(
           fieldsStream, formatName, VERSION_CURRENT, si.getId(), segmentSuffix);
       assert CodecUtil.indexHeaderLength(formatName, segmentSuffix)
@@ -616,30 +619,32 @@ public final class Lucene90CompressingStoredFieldsWriter extends StoredFieldsWri
     while (sub != null) {
       assert sub.mappedDocID == docCount : sub.mappedDocID + " != " + docCount;
       final StoredFieldsReader reader = mergeState.storedFieldsReaders[sub.readerIndex];
-      if (sub.mergeStrategy == MergeStrategy.BULK) {
-        final int fromDocID = sub.docID;
-        int toDocID = fromDocID;
-        final CompressingStoredFieldsMergeSub current = sub;
-        while ((sub = docIDMerger.next()) == current) {
-          ++toDocID;
-          assert sub.docID == toDocID;
+      switch (sub.mergeStrategy) {
+        case BULK -> {
+          final int fromDocID = sub.docID;
+          int toDocID = fromDocID;
+          final CompressingStoredFieldsMergeSub current = sub;
+          while ((sub = docIDMerger.next()) == current) {
+            ++toDocID;
+            assert sub.docID == toDocID;
+          }
+          ++toDocID; // exclusive bound
+          copyChunks(mergeState, current, fromDocID, toDocID);
+          docCount += (toDocID - fromDocID);
         }
-        ++toDocID; // exclusive bound
-        copyChunks(mergeState, current, fromDocID, toDocID);
-        docCount += (toDocID - fromDocID);
-      } else if (sub.mergeStrategy == MergeStrategy.DOC) {
-        copyOneDoc((Lucene90CompressingStoredFieldsReader) reader, sub.docID);
-        ++docCount;
-        sub = docIDMerger.next();
-      } else if (sub.mergeStrategy == MergeStrategy.VISITOR) {
-        assert visitors[sub.readerIndex] != null;
-        startDocument();
-        reader.document(sub.docID, visitors[sub.readerIndex]);
-        finishDocument();
-        ++docCount;
-        sub = docIDMerger.next();
-      } else {
-        throw new AssertionError("Unknown merge strategy [" + sub.mergeStrategy + "]");
+        case DOC -> {
+          copyOneDoc((Lucene90CompressingStoredFieldsReader) reader, sub.docID);
+          ++docCount;
+          sub = docIDMerger.next();
+        }
+        case VISITOR -> {
+          assert visitors[sub.readerIndex] != null;
+          startDocument();
+          reader.document(sub.docID, visitors[sub.readerIndex]);
+          finishDocument();
+          ++docCount;
+          sub = docIDMerger.next();
+        }
       }
     }
     finish(docCount);

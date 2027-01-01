@@ -21,3 +21,7 @@ plugins {
 }
 
 description = 'Grandparent project for Apache Lucene Core'
+
+tasks.named("dependencyUpdates").configure {
+  rejectPreReleases = true
+}

@@ -17,7 +17,182 @@
 
 # Apache Lucene Migration Guide
 
+## Migration from Lucene 11.x to Lucene 12.0
+
+### HnswGraphSearcher takes a VisitedSet instead of a BitSet (GITHUB#16806)
+
+The constructor `HnswGraphSearcher(NeighborQueue, BitSet)` is now
+`HnswGraphSearcher(NeighborQueue, VisitedSet)`, and the protected field `visited` is a
+`VisitedSet`. This interface has the `set`, `getAndSet` and `clear` methods of `BitSet`; create one
+with `VisitedSet.create(expectedVisitedNodes, graphSize)`.
+
 ## Migration from Lucene 10.x to Lucene 11.0
+
+### The spatial-extras module no longer depends on the s2-geometry library (GITHUB#17159)
+
+`S2ShapeFactory#getS2CellShape` now takes `org.apache.lucene.spatial.prefix.tree.S2CellId` instead
+of `com.google.common.geometry.S2CellId`. Implementations of `S2ShapeFactory` get the vertices of
+the cell from `S2CellId#getVertexRaw(int)`, which returns the same coordinates as
+`S2Cell#getVertexRaw(int)` of the s2-geometry library. The `io.sgr:s2-geometry-library-java`
+dependency is gone: applications that use other classes of this library must declare the
+dependency themselves. `S2PrefixTree` computes the same cells as before, so existing indexes
+remain valid.
+
+### Merges with several merge workers read vectors through copy() (GITHUB#16871)
+
+With `numMergeWorkers > 1`, `Lucene104HnswScalarQuantizedVectorsFormat` now also computes the
+centroid and quantizes the merged vectors on its merge workers. Each worker reads the vectors of
+the merged segments through `KnnVectorValues#copy()`, so a reader that wraps vector values, such as
+a `FilterCodecReader`, must implement `copy()`. Merges with one worker, the default, do not call it.
+
+### IntervalsSource.maxExtent() is abstract (GITHUB#17084)
+
+`IntervalsSource` has a new abstract method `maxExtent()`, the counterpart of `minExtent()`. It
+returns the largest width of any interval the source can return. Disjunctions use it to combine
+alternatives that always have the same width, which avoids expanding them into a cross product
+when they sit under an unordered, ordered or `maxgaps` source.
+
+Custom `IntervalsSource` subclasses must implement it. If the width of your intervals is not
+bounded, or you are not sure, return `Integer.MAX_VALUE`, which is always safe. Only return a
+value equal to `minExtent()` if every interval your source returns has exactly that width in
+every document, including at the start and end of a field.
+
+### IntervalsSource.pullUpDisjunctions() takes the maximum number of gaps (GITHUB#17148)
+
+`IntervalsSource.pullUpDisjunctions()` has been replaced by the abstract method
+`pullUpDisjunctions(int maxGaps)`. The argument is the maximum number of gaps accepted in an
+interval of the source, or `Integer.MAX_VALUE` if there is no limit. `Intervals.maxgaps()` now
+pushes the limit directly into minimizing ordered and unordered sources, rather than
+filtering the minimal ones afterwards, so a minimal interval that has too many gaps can no longer
+hide a wider interval that has too few. Queries that wrap ordered or unordered intervals in
+`maxgaps` can therefore return correct matches that they used to miss.
+
+Custom `IntervalsSource` subclasses must implement the new method in place of the old one:
+
+- A source that has no disjunctions to pull up, such as a term, can ignore the argument and return
+  `Collections.singleton(this)`, as before.
+- A source that wraps another and returns its intervals unchanged, or only filters them, such as
+  `extend` or `maxwidth`, should pass the argument on to the wrapped source and rebuild itself
+  around each of the results.
+- A source that combines several sources, or that looks at the extent of the intervals it wraps,
+  such as `containing`, should pull them up with `Integer.MAX_VALUE`, because the gaps inside a
+  sub-source count as part of its width. If it reports the gaps of a sub-source, it then pulls each
+  result for that source up again with the limit, which applies the limit without expanding
+  anything further.
+
+Two other behaviours have changed. `notContainedBy` now excludes an interval that is contained by
+any alternative of a disjunction in `big`. Before, if the alternatives had different widths, an
+interval was only excluded if every alternative contained it. And if expanding the disjunctions of
+a source would make more sources than `IndexSearcher.getMaxClauseCount()`, they are now left
+grouped, which can miss matches, rather than failing with an `IllegalArgumentException`.
+
+### Monitor's QueryTree subclasses implement collectTerms(TermCollector) (GITHUB#16997)
+
+`QueryTree#collectTerms(TermCollector)` is now the abstract method, and
+`collectTerms(BiConsumer)` is final. Subclasses, such as trees returned by a `CustomQueryHandler`,
+must override `collectTerms(TermCollector)` instead; `TermCollector` extends
+`BiConsumer<String, BytesRef>`, so the body usually stays the same.
+
+### Deprecated TokenSources methods have been removed (GITHUB#16985)
+
+The highlighter's `TokenSources` class now only has `getTokenStream(String field, Fields tvFields,
+String text, Analyzer analyzer, int maxStartOffset)` and `getTermVectorTokenStreamOrNull(String
+field, Fields tvFields, int maxStartOffset)`. The `getAnyTokenStream` and
+`getTokenStreamWithOffsets` methods and all other `getTokenStream` overloads are removed.
+Load the document's term vectors once with `reader.termVectors().get(docId)`, get the field value
+from the stored fields, and pass both to `getTokenStream`. Use `-1` as `maxStartOffset` for no limit.
+
+```java
+// before
+TokenStream ts = TokenSources.getAnyTokenStream(reader, docId, field, analyzer);
+// after
+Fields tvFields = reader.termVectors().get(docId);
+String text = reader.storedFields().document(docId).get(field);
+TokenStream ts = TokenSources.getTokenStream(field, tvFields, text, analyzer, -1);
+```
+
+### TruncateTokenFilter constructor replaced by static factory methods (GITHUB#16984)
+
+The constructor `TruncateTokenFilter(TokenStream, int)` has been removed. To accomplish
+the same functionality use the static factory methods `truncateAfterChars` or `truncateAfterCodePoints`.
+`truncateAfterChars` keeps the old char-length behavior; `truncateAfterCodePoints` is the
+Unicode-correct replacement.
+The factory parameter `prefixLength` has also been removed. Replace it with `truncateAfterChars`
+or `truncateAfterCodePoints` on `TruncateTokenFilterFactory`.
+
+### UnifiedHighlighter must be created through its Builder (GITHUB#16975)
+
+The deprecated `UnifiedHighlighter(IndexSearcher, Analyzer)` constructor, its setters and the
+protected `shouldXxx` methods were removed. Use the Builder via
+`UnifiedHighlighter.builder(searcher, analyzer).withXxx(...).build()` instead. Subclasses that
+overrode the `shouldXxx` methods should override `getFlags(String)`.
+
+### Explicit byte and float similarity vector search has been removed (GITHUB#16965)
+
+The `Explicit` variants of `ByteVectorSimilarityQuery` and `FloatVectorSimilarityQuery`
+have been removed. Use `Adaptive` instead. Drop `traversalSimilarity` and pass
+`resultSimilarity` plus an optional `decay` (default `0.5`); the constructors are not
+a drop-in rename.
+
+### RegExp.ASCII_CASE_INSENSITIVE has been removed (GITHUB#16968)
+
+The flag was deprecated in 10.x and already behaved the same as `RegExp.CASE_INSENSITIVE` (full
+Unicode case folding). Replace it with `RegExp.CASE_INSENSITIVE`.
+
+The flag's raw value `0x0100` is no longer accepted: calls like
+`new RegExp(s, syntax_flags, 0x0100)` to `RegExp(String, int, int)` now throw an
+`IllegalArgumentException` and must be changed to `new RegExp(s, syntax_flags, RegExp.CASE_INSENSITIVE)`.
+
+### SpanishMinimalStemFilter has been removed (GITHUB#16969)
+
+`SpanishMinimalStemFilter` and `SpanishMinimalStemFilterFactory` (SPI name `spanishMinimalStem`)
+were deprecated in favor of `SpanishPluralStemFilter` and are now removed.
+Use `SpanishPluralStemFilter` (SPI name `spanishPluralStem`) instead. Indexes analyzed with the old
+filter may need reindexing, as the stemming results can differ.
+
+### MatchAllDocsQuery and MatchNoDocsQuery no-args constructors (GITHUB#16962)
+
+`MatchAllDocsQuery` and `MatchNoDocsQuery` no-args constructors visibility has been narrowed
+from public to private. Use instead the singleton instances available in the `INSTANCE` field.
+The direct no-args instantiation `new MatchAllDocsQuery()` has to be replaced by static field's
+reference `MatchAllDocsQuery.INSTANCE` and `MatchNoDocsQuery.INSTANCE` for `new MatchNoDocsQuery()`.
+
+### FixBrokenOffsetsFilter has been removed (GITHUB#16964)
+
+The deprecated `FixBrokenOffsetsFilter` and its factory (SPI name `fixBrokenOffsets`) are gone.
+Offsets that go backwards are rejected at index time; fix the upstream token filter or tokenizer
+that produces them instead.
+
+### MergePolicy.MergeSpecification#segString(Directory) has been removed (GITHUB#16963)
+
+The deprecated `MergePolicy.MergeSpecification#segString(Directory)` method is gone. The `Directory`
+argument was already ignored, so call `MergeSpecification#toString()` instead. Subclasses that
+overrode `segString(Directory)` should override `toString()`.
+
+### SortField#setOptimizeSortWithIndexedData has been removed (GITHUB#14399)
+
+`SortField#setOptimizeSortWithIndexedData(false)` and `setOptimizeSortWithPoints(false)`, along with
+their getters, are gone. Wrap the sort field instead: `SortField.withoutPruning(sortField)`. The
+wrapper is immutable and never lets comparators skip documents using points, terms or doc values
+skippers. Early termination for sorts that are a prefix of the index sort still applies. The
+wrapper is for searching only: it cannot be used as an index sort, and `getIndexSorter()` throws
+`UnsupportedOperationException`.
+
+`FieldComparator#setSingleSort`, `FieldComparator#disableSkipping` and
+`LeafFieldComparator#disableSkipping` were removed too. Custom comparators that relied on
+`setSingleSort` can use the `Pruning` they are constructed with: a single sort field that is not
+paging gets `Pruning.GREATER_THAN_OR_EQUAL_TO`, and has no top value set.
+
+### Java 25 is the minimum required JDK (GITHUB#14229, GITHUB#15215)
+
+Lucene 11 requires Java 25. Rebuild and run on JDK 25 or newer before upgrading
+library versions.
+
+### Security Manager support has been removed (GITHUB#14801)
+
+All Security Manager and `java.security` related code has been removed. That machinery is
+effectively dead on Java 24+. Drop any `java.security.manager` flags or policy
+files that existed only for Lucene.
 
 ### JUnit5/jupiter support in the test-framework
 
@@ -31,8 +206,10 @@ support.
 
 #### Key changes
 
-- All tests must be Jupiter tests, typically this means
-methods must be annotated with `@Test`. Method prefix
+These apply if you extend `LuceneTestCaseJupiter`. `LuceneTestCase` (JUnit4) is
+unchanged.
+
+- Methods must be annotated with `@Test`. Method prefix
 `test*` is not sufficient. Methods that are named `test*` but are not tests
 will cause validation errors.
 - You can use parameterized tests, dynamic tests, etc. All these are supported.
@@ -48,29 +225,97 @@ called `LuceneTestCaseParent` but you should reference them either
 without an explicit type or via the type of the parent class
 for your test framework. The parent class may be removed in the future.
 
-### Relaxed Index Upgrade Policy (GITHUB#13797)
+### TermGroupFacetCollector and GroupFacetCollector removed (GITHUB#16292, GITHUB#16779)
+
+`TermGroupFacetCollector` and its base class `GroupFacetCollector` have been removed.
+Use `TermGroupFacetCollectorManager` with `IndexSearcher#search(Query, CollectorManager)`
+instead. `size`, `minCount`, and `orderByCount` are now constructor arguments; merging
+happens in `reduce()`.
+
+`GroupedFacetResult` and `FacetEntry` are now top-level types in
+`org.apache.lucene.search.grouping`. `FacetEntry` is nested in `GroupedFacetResult`
+(`GroupedFacetResult.FacetEntry`).
+
+Before:
+
+```java
+TermGroupFacetCollector collector =
+    TermGroupFacetCollector.createTermGroupFacetCollector(
+        groupField, facetField, facetFieldMultivalued, facetPrefix, initialSize);
+searcher.search(query, collector);
+TermGroupFacetCollector.GroupedFacetResult result =
+    collector.mergeSegmentResults(offset + limit, minCount, orderByCount);
+List<TermGroupFacetCollector.FacetEntry> entries = result.getFacetEntries(offset, limit);
+```
+
+After:
+
+```java
+TermGroupFacetCollectorManager manager =
+    new TermGroupFacetCollectorManager(
+        groupField,
+        facetField,
+        facetFieldMultivalued,
+        facetPrefix,
+        offset + limit,
+        minCount,
+        orderByCount);
+GroupedFacetResult result = searcher.search(query, manager);
+List<GroupedFacetResult.FacetEntry> entries = result.getFacetEntries(offset, limit);
+```
+
+### VectorValueSource and MultiValueSource have been removed (GITHUB#16814)
+
+`VectorValueSource` and its base class `MultiValueSource` have been removed without a replacement
+
+### `supportsConcurrency` constructors have been removed (GITHUB#16833)
+
+The `TopFieldCollectorManager` and `TopScoreDocCollectorManager` constructors that
+took a `boolean supportsConcurrency` argument have been removed. The flag has been
+a no-op since Lucene 10.1. Drop the last argument.
+
+```java
+// Before
+new TopScoreDocCollectorManager(numHits, after, totalHitsThreshold, true);
+new TopFieldCollectorManager(sort, numHits, after, totalHitsThreshold, false);
+
+// After
+new TopScoreDocCollectorManager(numHits, after, totalHitsThreshold);
+new TopFieldCollectorManager(sort, numHits, after, totalHitsThreshold);
+```
+
+### Directory#copyFrom is now abstract (GITHUB#16530)
+
+`Directory#copyFrom` no longer has a default implementation, so classes that extend
+`Directory` directly must now implement it. Subclasses of `BaseDirectory` inherit the
+standard implementation, which routes the copy through `createOutput`; it is also
+available to subclasses as the protected final helper `Directory#copyThroughCreateOutput`.
+
+`FilterDirectory#copyFrom` no longer delegates to the wrapped directory's `copyFrom`.
+It instead routes through `createOutput`, so filter directories that override
+`createOutput` for per-file bookkeeping now see copied files as well. Filter directories
+that relied on the wrapped directory's optimized copy should override `copyFrom` and
+delegate explicitly, as `HardlinkCopyDirectoryWrapper` does.
+
+### Relaxed Index Upgrade Policy (GITHUB#13797, GITHUB#16741)
 
 Starting with Lucene 11.0.0, the index upgrade policy has been relaxed to allow safe upgrades across multiple major version numbers without reindexing when no format breaks occur.
 
 #### Key Changes
 
 - `Version.MIN_SUPPORTED_MAJOR` is now manually maintained instead of auto-computed as `LATEST.major-1`
-- Set to 10 for Lucene 11.0.0, allowing indexes created with Lucene 10.x to be opened directly
+- Set to 9 for Lucene 11.0.0, so indexes created with Lucene 9.x remain fully supported (open and write)
 - Will only be bumped when actual incompatible format changes are introduced
-
-#### Two-Tier Version Policy
-
-1. **Index opening policy**: An index can be opened if its creation version >= `MIN_SUPPORTED_MAJOR`
-2. **Codec reader policy**: Segments can only be read directly if written by current or previous major version number
+- The distinction between write and read-only compatibility is removed: all the built-in codecs provide full support
 
 #### Upgrade Scenarios
 
 ##### Scenario 1: No format breaks (wider upgrade span)
 
-- Index created with Lucene 10.x can be opened directly in Lucene 11.x, 12.x, 13.x, 14.x (as long as MIN_SUPPORTED_MAJOR stays ≤ 10)
+- Index created with Lucene 9.x can be opened directly in Lucene 10.x, 11.x, 12.x, 13.x, 14.x (as long as MIN_SUPPORTED_MAJOR stays ≤ 9)
 - Simply open the index with the new version; segments will be upgraded gradually through normal merging
 - Optional: Call `forceMerge()` or use `UpgradeIndexMergePolicy` to upgrade segment formats immediately
-- **Important**: You still only get one upgrade per index lifetime. Once MIN_SUPPORTED_MAJOR is bumped above 10, the index becomes unopenable and must be reindexed.
+- **Important**: You still only get one upgrade per index lifetime. Once MIN_SUPPORTED_MAJOR is bumped above 9, the index becomes unopenable and must be reindexed.
 
 ##### Scenario 2: Format breaks occur
 
@@ -80,17 +325,16 @@ Starting with Lucene 11.0.0, the index upgrade policy has been relaxed to allow 
 
 ##### Scenario 3: After using your upgrade
 
-- Index created with Lucene 10.x, successfully opened with Lucene 14.x
-- The index's creation version is still 10 (this never changes)
-- When Lucene 15+ bumps MIN_SUPPORTED_MAJOR above 10, this index becomes unopenable
+- Index created with Lucene 9.x, successfully opened with Lucene 14.x
+- The index's creation version is still 9 (this never changes)
+- When Lucene 15+ bumps MIN_SUPPORTED_MAJOR above 9, this index becomes unopenable
 - Must reindex to continue using newer Lucene versions
 
 #### Upgrade Example
 
 ```java
-// Opening an index created with Lucene 10.x in Lucene 11.x+
+// Opening an index created with Lucene 9.x or 10.x in Lucene 11.x+
 try (Directory dir = FSDirectory.open(indexPath)) {
-    // This will now succeed (if MIN_SUPPORTED_MAJOR <= 10)
     try (DirectoryReader reader = DirectoryReader.open(dir)) {
         // Index can be read normally
     }
@@ -113,14 +357,36 @@ Enhanced error messages will clearly indicate:
 This parameter has no replacement, TieredMergePolicy no longer bounds the
 number of segments that may be merged together.
 
-### Snowball dependency upgrade (Dutch stemmer)
+### Snowball dependency upgrade (GITHUB#15505)
 
-Snowball replaced the "Dutch" stemmer by the "Kraaij-Pohlmann" stemmer (previous called dutch-kp). As a result Lucene supports 2 Dutch stemmers:
+Lucene 11 upgrades the bundled Snowball stemmers
+([GITHUB#15505](https://github.com/apache/lucene/pull/15505)). Several
+algorithms emit different stems than Lucene 10 (English, French, German,
+Dutch, and others). Existing indexes that used Snowball stemming should
+be reindexed so search-time analysis matches indexed tokens.
 
-- DutchStemmer, which is now the "Kraaij-Pohlmann" stemmer.
-- Dutch_porterStemmer, which is the DutchStemmer from Lucene-10 and before.
+#### Dutch stemmer
 
-Opening an pre Lucene-11 index which is indexed using the DutchStemmer will succeed, but due to the different stemmer implementation a re-index is needed in order to make searching work correctly. Or replace DutchStemmer by Dutch_porterStemmer in your code.
+Snowball replaced the "Dutch" stemmer with the "Kraaij-Pohlmann" stemmer
+(previously called dutch-kp). Lucene now ships two Dutch stemmers:
+
+- `DutchStemmer`, which is now the Kraaij-Pohlmann stemmer.
+  `DutchAnalyzer` and `language="Dutch"` use this.
+- `Dutch_porterStemmer`, which is the Dutch stemmer from Lucene 10 and
+  earlier.
+
+A pre-Lucene-11 index that used `DutchStemmer` can still be opened, but
+search will not match until you reindex, or switch the query analyzer to
+`Dutch_porterStemmer` / `language="Dutch_porter"` to keep the old stems.
+
+#### New stemmers
+
+- `PolishStemmer`, plus `PolishSnowballAnalyzer` in the stempel module
+  (an alternative to the Stempel-based `PolishAnalyzer`).
+- `EsperantoStemmer`
+
+Select them with `SnowballFilter` / `SnowballPorterFilterFactory` using
+`language="Polish"` or `language="Esperanto"`.
 
 ### Query caching is now disabled by default
 
@@ -133,21 +399,57 @@ long maxRamBytesUsed = 50 * 1024 * 1024; // 50MB
 IndexSearcher.setDefaultQueryCache(new LRUQueryCache(maxCachedQueries, maxRamBytesUsed));
 ```
 
+### Filtered HNSW search default threshold (GITHUB#14160)
+
+Filter-optimized HNSW search now runs when 60% or fewer vectors pass the
+pre-filter (`KnnSearchStrategy.DEFAULT_FILTERED_SEARCH_THRESHOLD`). Recall and
+latency for filtered kNN can change with no API change. To pick a different
+cutoff, pass `new KnnSearchStrategy.Hnsw(threshold)` to the vector query
+constructor (`0` never uses the filtered path, `100` always does).
+
+### Expressions compiler no longer depends on ASM (GITHUB#14597)
+
+The expressions module compiles with the JDK Classfile API instead of ASM.
+Do not rely on Lucene to put ASM on the classpath.
+
 ### Possibility to optimize `readGroupVInt()` in `DataInput` subclasses removed (GITHUB#15116)
 
-Any subclass of `DataInput` that have implemented `readGroupVInt()` need to remove that implementation.
+Any subclass of `DataInput` that has implemented `readGroupVInt()` needs to remove that implementation.
 
 Instead make sure that subclasses of `IndexInput` implement `RandomAccessInput`.
-Pure `DataInput` subclasses cannot be optimized anymore as they cannot offer random access and seeking.`
+Pure `DataInput` subclasses cannot be optimized anymore as they cannot offer random access and seeking.
 
 ### SortField.setMissingValue() has been removed
 
 Missing values should be configured in SortField constructor methods, as they are now final.
+`SortedNumericSortField` and `SortedSetSortField` take the missing value after a
+selector argument, not in the same position as `SortField`.
+
+```java
+// Before
+SortField sf = new SortField("price", SortField.Type.LONG);
+sf.setMissingValue(0L);
+
+// After
+SortField sf = new SortField("price", SortField.Type.LONG, false, 0L);
+
+// SortedNumericSortField
+new SortedNumericSortField(
+    "price", SortField.Type.LONG, false, SortedNumericSelector.Type.MIN, 0L);
+// SortedSetSortField
+new SortedSetSortField(
+    "category", false, SortedSetSelector.Type.MIN, SortField.STRING_LAST);
+```
 
 ### MatchAllDocs and MatchNoDocs are singletons
 
 MatchAllDocs and MatchNoDocs queries should use the INSTANCE final field instead of creating
 new objects. The constructors will be removed in the future.
+
+```java
+Query all = MatchAllDocsQuery.INSTANCE; // not new MatchAllDocsQuery()
+Query none = MatchNoDocsQuery.INSTANCE; // not new MatchNoDocsQuery()
+```
 
 ### APIs for configuring compound file creation thresholds have been updated and moved
 
@@ -182,10 +484,11 @@ mp.getMaxCFSSegmentSizeMB();
 
 ```java
 IndexWriterConfig iwc = new IndexWriterConfig(analyzer);
-iwc.getConfig().getCodec().compoundFormat().setShouldUseCompoundFile(false);
-iwc.getConfig().getCodec().compoundFormat().setMaxCFSSegmentSizeMB(512);
-iwc.getConfig().getCodec().compoundFormat().getShouldUseCompoundFile();
-iwc.getConfig().getCodec().compoundFormat().getMaxCFSSegmentSizeMB();
+CompoundFormat cfs = iwc.getCodec().compoundFormat();
+cfs.setShouldUseCompoundFile(false);
+cfs.setMaxCFSSegmentSizeMB(512);
+cfs.getShouldUseCompoundFile();
+cfs.getMaxCFSSegmentSizeMB();
 ```
 
 ### Implicit determinization removed from RegexpQuery and WildcardQuery
@@ -215,9 +518,514 @@ Automaton dfa = Operations.determinize(WildcardQuery.toAutomaton(new Term("myfie
 Query query = new AutomatonQuery(new Term("myfield", pattern), dfa);
 ```
 
+### Implicit determinization removed from SimplePatternTokenizer and SimplePatternSplitTokenizer (GITHUB#16999)
+
+`SimplePatternTokenizer` and `SimplePatternSplitTokenizer` now accept non-deterministic automata, and
+only determinize as-needed while matching. The `(AttributeFactory, String, int determinizeWorkLimit)`
+constructors have been removed; use `(AttributeFactory, new RegExp(regexp).toAutomaton())` instead.
+The `determinizeWorkLimit` argument of `SimplePatternTokenizerFactory` and
+`SimplePatternSplitTokenizerFactory` has also been removed.
+
+If you'd like to force the previous behavior, determinize the automaton yourself and pass it to the
+tokenizer:
+
+```java
+String re = "ab|ac";
+Automaton dfa = Operations.determinize(new RegExp(re).toAutomaton(), 10000);
+Tokenizer tokenizer = new SimplePatternTokenizer(dfa);
+```
+
+### `QueryVisitor.consumeTermsMatching` takes `Supplier<ByteRunnable>`
+
+Because automata may now be a DFA or an NFA, `consumeTermsMatching` takes
+`Supplier<ByteRunnable>` instead of `ByteRunAutomaton`. `ByteRunAutomaton` still
+implements `ByteRunnable`. `QueryVisitor` implementers must update the override.
+
+```java
+// Before
+@Override
+public void consumeTermsMatching(Query query, String field, ByteRunAutomaton automaton) {
+    // ...
+}
+
+// After
+@Override
+public void consumeTermsMatching(Query query, String field, Supplier<ByteRunnable> automaton) {
+    ByteRunnable runnable = automaton.get();
+    // ...
+}
+```
+
 ### CollectionStatistics and TermStatistics have been renamed to FieldStats and TermStats (GITHUB#15929)
 
-Corresponding methods and parameters have been renamed accordingly.
+Corresponding methods and parameters have been renamed accordingly:
+`IndexSearcher.collectionStatistics` is now `fieldStats`,
+`IndexSearcher.termStatistics` is now `termStats`.
+
+```java
+// Before (IndexSearcher)
+@Override
+public CollectionStatistics collectionStatistics(String field) throws IOException { ... }
+
+@Override
+public TermStatistics termStatistics(Term term, int docFreq, long totalTermFreq) throws IOException { ... }
+
+// Before (Similarity)
+public SimScorer scorer(float boost, CollectionStatistics collectionStats, TermStatistics... termStats) { ... }
+
+// After (IndexSearcher)
+@Override
+public FieldStats fieldStats(String field) throws IOException { ... }
+
+@Override
+public TermStats termStats(Term term, int docFreq, long totalTermFreq) throws IOException { ... }
+
+// After (Similarity)
+public SimScorer scorer(float boost, FieldStats fieldStats, TermStats... termStats) { ... }
+```
+
+### RegExp optional complement syntax has been removed (GITHUB#15750)
+
+The `~` complement syntax (`RegExp.DEPRECATED_COMPLEMENT` int flag and
+`RegExp.Kind.REGEXP_DEPRECATED_COMPLEMENT` enum value) was deprecated in Lucene
+10 and removed in 11. `RegExp.ALL` no longer includes that flag. Prefer
+complement bracket expressions (`[^...]`) instead; for example, `[^fo]` matches
+any character that is not an `f` or `o`.
+
+### `PriorityQueue` now takes a `LessThan` (GITHUB#14873)
+
+The one-arg constructor and overridable `lessThan` method were removed
+([GITHUB#14871](https://github.com/apache/lucene/pull/14871),
+[GITHUB#14873](https://github.com/apache/lucene/pull/14873)). Callers that do
+not need a named subclass should use `PriorityQueue.usingLessThan` or
+`usingComparator`. Named subclasses that still need heap access pass
+`LessThan` into `super`.
+
+```java
+// Before
+PriorityQueue<ScoreDoc> pq = new PriorityQueue<ScoreDoc>(numHits) {
+    @Override
+    protected boolean lessThan(ScoreDoc a, ScoreDoc b) {
+        return a.score < b.score;
+    }
+};
+
+// After: no subclass needed
+PriorityQueue<ScoreDoc> pq = PriorityQueue.usingLessThan(numHits, (a, b) -> a.score < b.score);
+
+// After: named subclass that still needs heap access
+class HitQueue extends PriorityQueue<ScoreDoc> {
+    HitQueue(int size) {
+        super(size, (a, b) -> a.score < b.score);
+    }
+}
+```
+
+### `PriorityQueue.remove` has been removed (GITHUB#15493)
+
+`remove` did a linear identity scan, not `equals`
+([GITHUB#15309](https://github.com/apache/lucene/issues/15309),
+[GITHUB#15493](https://github.com/apache/lucene/pull/15493)). Implement it on a
+subclass if you still need it (`getHeapArray`, `size`, `upHeap`, and `downHeap`
+stay protected).
+
+### `CollectionUtil.newHashMap` / `newHashSet` have been removed (GITHUB#15517)
+
+Use `HashMap.newHashMap` / `HashSet.newHashSet`.
+
+```java
+// Before
+Map<String, Integer> map = CollectionUtil.newHashMap(expectedSize);
+Set<String> set = CollectionUtil.newHashSet(expectedSize);
+
+// After
+Map<String, Integer> map = HashMap.newHashMap(expectedSize);
+Set<String> set = HashSet.newHashSet(expectedSize);
+```
+
+### Two-arg `Operations.concatenate` / `union` have been removed (GITHUB#15762)
+
+`Operations.concatenate(Automaton, Automaton)` and
+`Operations.union(Automaton, Automaton)` were removed (deprecated in 10.2,
+[GITHUB#14209](https://github.com/apache/lucene/pull/14209)). Use the
+`List` / `Collection` overloads.
+
+```java
+// Before
+Automaton u = Operations.union(a, b);
+Automaton c = Operations.concatenate(a, b);
+
+// After
+Automaton u = Operations.union(List.of(a, b));
+Automaton c = Operations.concatenate(List.of(a, b));
+```
+
+### `Operations.complement()` and `minus()` are deprecated (GITHUB#15763, GITHUB#15755)
+
+These methods are slow and will be removed in Lucene 12. Prefer other automaton
+operations in production. For tests, `minus` is available as
+`AutomatonTestUtil.minus()`.
+
+### Cheap reader getters no longer throw `IOException` (GITHUB#16057)
+
+[GITHUB#16052](https://github.com/apache/lucene/issues/16052) /
+[GITHUB#16057](https://github.com/apache/lucene/pull/16057) /
+[GITHUB#16059](https://github.com/apache/lucene/pull/16059) /
+[GITHUB#16060](https://github.com/apache/lucene/pull/16060): `LeafReader.terms`
+/ `getPointValues` / `getDocValuesSkipper`, `Fields.terms`,
+`Terms.getSumTotalTermFreq` / `getSumDocFreq` / `getDocCount`, and
+`PointValues` min/max/dimension getters no longer throw. Overrides must drop
+`throws IOException`. Remaining I/O inside those getters should be wrapped as
+`UncheckedIOException`.
+
+```java
+// Before
+@Override
+public Terms terms(String field) throws IOException {
+    return in.terms(field);
+}
+
+// After
+@Override
+public Terms terms(String field) {
+    return in.terms(field);
+}
+```
+
+### `LRUQueryCache` changes (GITHUB#15558, GITHUB#17056, GITHUB#17173, GITHUB#17187)
+
+[GITHUB#15558](https://github.com/apache/lucene/pull/15558)
+([GITHUB#14222](https://github.com/apache/lucene/issues/14222)) splits the
+query cache into partitions to reduce lock contention. `clearCoreCacheKey` now
+takes `IndexReader.CacheKey` instead of `Object`:
+
+```java
+cache.clearCoreCacheKey(reader.getCoreCacheHelper().getKey());
+```
+
+The constructor that takes `leavesToCache` and `skipCacheFactor` has been removed.
+Use `LRUQueryCache.Config` instead
+([GITHUB#17187](https://github.com/apache/lucene/pull/17187)):
+
+```java
+LRUQueryCache cache =
+    new LRUQueryCache(
+        LRUQueryCache.Config.builder(maxRamBytesUsed)
+            .maxSize(maxSize)
+            .leavesToCache(leavesToCache)
+            .skipCacheFactor(skipCacheFactor)
+            .build());
+```
+
+`maxSize` is optional in the builder and is not limited by default, so the cache
+is bounded by `maxRamBytesUsed` alone. It now counts cache entries, one per
+segment-query pair, rather than queries, so a value tuned for 10.x caches fewer
+queries than before.
+
+`maxSize` and `maxRamBytesUsed` must be positive
+([GITHUB#17056](https://github.com/apache/lucene/pull/17056),
+[GITHUB#17187](https://github.com/apache/lucene/pull/17187)). To turn caching
+off, call `IndexSearcher#setQueryCache(null)` instead. When you set
+`numberOfPartitions` yourself, it must be a power of two and no greater than
+`maxSize` if you set it.
+
+`clearCoreCacheKey` and `clearQuery` no longer remove entries right away. They
+queue them, and the entries are removed when `cleanUp()` runs, or on a schedule
+if you set `Config.Builder#cacheCleanUpParameters` with an executor.
+
+The stats callbacks fire as often as in 10.x. `onQueryCache` and
+`onQueryEviction` fire once per distinct query, and `onDocIdSetCache` and
+`onDocIdSetEviction` fire once per `(segment, query)` entry. Clearing a segment
+now fires `onDocIdSetEviction` once per entry instead of once per segment, and
+the reported byte counts differ slightly from 10.x.
+
+All of a query's entries live in one partition, so by default the query and its
+entries can use at most 20% of its RAM ([GITHUB#17173](https://github.com/apache/lucene/pull/17173)).
+Entries past that aren't cached. Change it with
+`Config.Builder#maxRamFractionPerQuery`.
+
+`get` and `putIfAbsent` are now public and final, since the cache relies on them for its
+accounting. To customize caching, override `tryPopulateCache` or `cacheImpl`. To observe it, use
+the `on*` callbacks.
+
+### `checkIntegrity` now takes `MergePolicy.OneMerge` (GITHUB#16281)
+
+Codec `checkIntegrity()` on `DocValuesProducer`, `FieldsProducer`,
+`KnnVectorsReader` / `FlatVectorsReader`, `StoredFieldsReader`,
+`PostingsReaderBase`, and `PointsReader` is now
+`checkIntegrity(MergePolicy.OneMerge)` so checksums can abort with the merge.
+Pass `null` when there is no merge. `LeafReader.checkIntegrity()` is still
+no-arg.
+
+```java
+// During a merge, pass the merge so checksums can abort
+producer.checkIntegrity(oneMerge);
+
+// Outside a merge
+producer.checkIntegrity(null);
+
+// LeafReader is unchanged
+leafReader.checkIntegrity();
+```
+
+### `PerFieldKnnVectorsFormat.FieldsReader` is hidden (GITHUB#15187)
+
+`FieldsReader` is no longer a public type. Use
+`KnnVectorsReader.unwrapReaderForField(String)` (default: `return this`)
+instead of `instanceof FieldsReader` + `getFieldReader`.
+
+```java
+// Before
+if (reader instanceof PerFieldKnnVectorsFormat.FieldsReader perField) {
+    reader = perField.getFieldReader(field);
+}
+
+// After
+reader = reader.unwrapReaderForField(field);
+```
+
+### `ScorerSupplier.cost()` throws `IOException` (GITHUB#16518)
+
+Overrides that wrap another supplier must declare `throws IOException`.
+
+### `ScorerSupplier.setTopLevelScoringClause` no longer throws (GITHUB#14291)
+
+Drop `throws IOException` from overrides.
+
+```java
+@Override
+public long cost() throws IOException {
+    return in.cost();
+}
+
+@Override
+public void setTopLevelScoringClause() {
+    in.setTopLevelScoringClause();
+}
+```
+
+### `IndexInput.prefetch` returns `boolean` (GITHUB#15627)
+
+[GITHUB#15627](https://github.com/apache/lucene/pull/15627)
+([GITHUB#15515](https://github.com/apache/lucene/issues/15515)):
+`IndexInput.prefetch` / `RandomAccessInput.prefetch` return `true` when
+something was actually prefetched (callers can defer the read). The default
+implementation returns `false` (no-op). Overrides must return that flag.
+
+```java
+if (in.prefetch(offset, length)) {
+    // the implementation actually prefetched; the read can be deferred
+}
+```
+
+### `CheckedIntConsumer` renamed to `IOIntConsumer` (GITHUB#14973)
+
+`org.apache.lucene.search.CheckedIntConsumer` is now
+`org.apache.lucene.util.IOIntConsumer`.
+
+```java
+// Before
+import org.apache.lucene.search.CheckedIntConsumer;
+CheckedIntConsumer consumer = doc -> { ... };
+
+// After
+import org.apache.lucene.util.IOIntConsumer;
+IOIntConsumer consumer = doc -> { ... };
+```
+
+### IEEE FLOAT16 vector APIs (GITHUB#16383)
+
+Custom `LeafReader` / knn codec authors must implement the new `FLOAT16` APIs.
+Typical application code is unaffected unless it switches on `VectorEncoding`.
+
+`LeafReader.getFloat16VectorValues` is abstract (`FilterLeafReader` already
+delegates). `KnnVectorsReader` / `FlatVectorsReader` /
+`FlatVectorsScorer` gained `getFloat16VectorValues`, `search(short[])`, and
+`getRandomVectorScorer(..., short[])`. Custom readers and exhaustive
+`VectorEncoding` switches need a `FLOAT16` arm.
+
+```java
+switch (fieldInfo.getVectorEncoding()) {
+    case BYTE -> reader.getByteVectorValues(field);
+    case FLOAT32 -> reader.getFloatVectorValues(field);
+    case FLOAT16 -> reader.getFloat16VectorValues(field);
+}
+```
+
+### `DictionaryCompoundWordTokenFilter` deprecated constructor removed (GITHUB#14356)
+
+The deprecated constructor that took both `onlyLongestMatch` and
+`onlyLongestMatchIgnoreSubwords` has been removed. Lucene 10 already added the
+replacement that takes only `onlyLongestMatchIgnoreSubwords`
+([GITHUB#14278](https://github.com/apache/lucene/pull/14278),
+[GITHUB#14311](https://github.com/apache/lucene/pull/14311)). Remaining
+constructors are `(TokenStream, CharArraySet)` and
+`(TokenStream, CharArraySet, minWordSize, minSubwordSize, maxSubwordSize,
+onlyLongestMatchIgnoreSubwords)`.
+
+```java
+// Before (deprecated in 10.x)
+new DictionaryCompoundWordTokenFilter(
+    input, dictionary, minWordSize, minSubwordSize, maxSubwordSize,
+    onlyLongestMatch, onlyLongestMatchIgnoreSubwords);
+
+// After
+new DictionaryCompoundWordTokenFilter(
+    input, dictionary, minWordSize, minSubwordSize, maxSubwordSize,
+    onlyLongestMatchIgnoreSubwords);
+```
+
+### `DocIdSet` API changes (GITHUB#14284, GITHUB#14288, GITHUB#14290, GITHUB#14297)
+
+`DocIdSet.iterator()` no longer throws `IOException`. The unused
+`DocIdSet.all()` factory was removed. `DocIdSet.bits()` and
+`BitDocIdSet.bits()` were removed: wrapping a `BitSet` just to unwrap it was
+redundant.
+
+```java
+// Before
+@Override
+public DocIdSetIterator iterator() throws IOException {
+    return in.iterator();
+}
+
+BitSet bits = new BitDocIdSet(bitSet).bits();
+
+// After
+@Override
+public DocIdSetIterator iterator() {
+    return in.iterator();
+}
+
+BitSet bits = bitSet; // keep the BitSet you already have
+// or, if you have a DocIdSetIterator and need a BitSet:
+BitSet fromIterator = BitSet.of(iterator, maxDoc);
+```
+
+If you used `DocIdSet.all(maxDoc)`, iterate with `DocIdSetIterator.all(maxDoc)`
+instead.
+
+### `HnswConcurrentMergeBuilder` dropped `maxConn` (GITHUB#14097)
+
+The constructor no longer takes `M` / `maxConn`; `OnHeapHnswGraph` already
+has it.
+
+```java
+// Before
+new HnswConcurrentMergeBuilder(
+    taskExecutor, numWorkers, scorerSupplier, maxConn, beamWidth, hnsw, initializedNodes);
+
+// After
+new HnswConcurrentMergeBuilder(
+    taskExecutor, numWorkers, scorerSupplier, beamWidth, hnsw, initializedNodes);
+```
+
+### `TopGroups.merge` now takes a `List` (GITHUB#15897)
+
+```java
+// Before
+TopGroups<BytesRef> merged =
+    TopGroups.merge(shardGroups, groupSort, docSort, docOffset, docTopN, scoreMergeMode);
+
+// After (shardGroups is a TopGroups[])
+TopGroups<BytesRef> merged =
+    TopGroups.merge(Arrays.asList(shardGroups), groupSort, docSort, docOffset, docTopN, scoreMergeMode);
+```
+
+If you already have a `List`, pass it directly.
+
+### `TopFieldCollectorManager.getCollectors()` has been removed (GITHUB#15605)
+
+Internal collector tracking was removed. There is no replacement.
+`IndexSearcher.search(query, manager)` is unchanged. Only code that called
+`getCollectors()` needs to change.
+
+### `long[]` GroupVInt APIs moved to backward-codecs (GITHUB#15113)
+
+`int[]` group-varint encoding stays in core (`DataOutput.writeGroupVInts`,
+`org.apache.lucene.util.GroupVIntUtil`). The legacy `long[]` APIs were removed
+from core and now live in `org.apache.lucene.backward_codecs.store.GroupVIntUtil`.
+
+```java
+// Before (core)
+org.apache.lucene.util.GroupVIntUtil.readGroupVInts(in, longDst, limit);
+
+// After (backward-codecs only)
+org.apache.lucene.backward_codecs.store.GroupVIntUtil.readGroupVInts(in, longDst, limit);
+```
+
+### Deprecated CheckIndex parameters have been removed (GITHUB#11023)
+
+The `-fast` and `-slow` CLI flags have been removed. Use `-level` (`1`-`3`;
+default `1`). Old `-fast` is the default (`1`); old `-slow` is `-level 3`.
+
+### `IndexSearcher.search()` requires a `CollectorManager` (GITHUB#16085)
+
+The search methods that accepted `Collector` have been removed. Collectors must be rewritten to be thread safe and provided by a wrapping `CollectorManager.newCollector()`. The manager will generally need to merge results from multiple Collectors in its `reduce()` method.
+
+### BinaryDocValues#binaryValues has been removed (GITHUB#16286)
+
+`BinaryDocValues#binaryValues`, added in 10.6.0 and deprecated in 10.6.2, has been removed. Read
+values one by one with `advanceExact(doc)` and `binaryValue()` instead, and copy a value with
+`BytesRef.deepCopyOf` if it must outlive the next call.
+
+## Migration from Lucene 10.5 to Lucene 10.6
+
+### Thai analysis: output of `ThaiAnalyzer`, its default stopwords and `ThaiTokenizer` changed
+
+Lucene 10.6 improves Thai analysis (GITHUB#16717, GITHUB#16718, GITHUB#16720, GITHUB#16722,
+GITHUB#16727). Most of it is additive: `ThaiCharFilter`, `ThaiNormalizationFilter`,
+`ThaiRepeatFilter` (SPI names `thai`, `thaiNormalization`, `thaiRepeat`), a user dictionary and a
+configurable buffer size for `ThaiTokenizer`. Three existing defaults also produce different terms
+than in 10.5 for some input. An index built with 10.5 may therefore stop matching queries analyzed
+with 10.6 until it is reindexed.
+
+- `ThaiAnalyzer` applies `ThaiCharFilter` to the input and runs `ThaiNormalizationFilter` and
+  `ThaiRepeatFilter` between `DecimalDigitFilter` and the stop filter. `normalize()` applies the
+  char filter and `ThaiNormalizationFilter` too. Text with decomposed Sara Am (`น` + `ํ` + `้` + `า`),
+  doubled Sara E (`เเ`), repeated or misordered vowel and tone marks, zero-width characters, or the
+  repetition mark `ๆ` is analyzed differently.
+- `ThaiAnalyzer.getDefaultStopSet()` returns a different list: 87 entries instead of 115. 30 words
+  that are common content words (for example `ผล`, `เปิด`, `ส่ง`, `ทาง`) were removed and `ทำให้` and
+  `สำหรับ` were added. Words that used to be dropped from the index are now indexed.
+- `ThaiTokenizer` treats whitespace as a safe place to cut when its 1024-character buffer fills,
+  in addition to line and paragraph separators. Only text with no sentence break for 1024 or more
+  characters is affected: a word that used to be split at the end of the buffer is no longer split,
+  and the cut points for the following text can move.
+
+Example (10.5 behavior built by hand, compared with `new ThaiAnalyzer()` from 10.6):
+
+| Input | 10.5 | 10.6 |
+|---|---|---|
+| `น` `ํ` `้` `า` + `ตาลทราย` | `นํ้าตาลทราย` | `น้ำตาล`, `ทราย` |
+| `เเมวนอนหลับ` | `เเมวน`, `อ`, `น`, `หลับ` | `แมว`, `นอน`, `หลับ` |
+| `ผลไม้และการเปิดตัวสินค้า` | `ผลไม้`, `ตัว`, `สินค้า` | `ผลไม้`, `เปิด`, `ตัว`, `สินค้า` |
+| `สวัสดีๆ` | `สวัสดี`, `ๆ` | `สวัสดี`, `สวัสดี` |
+
+To keep the 10.5 output (for example to search an existing index without reindexing), build the
+analyzer from the previous components. `legacyStopSet` is the `stopwords.txt` shipped with 10.5:
+
+```java
+Analyzer legacyThai =
+    new StopwordAnalyzerBase(legacyStopSet) {
+      @Override
+      protected TokenStreamComponents createComponents(String fieldName) {
+        Tokenizer source = new ThaiTokenizer();
+        TokenStream result = new LowerCaseFilter(source);
+        result = new DecimalDigitFilter(result);
+        result = new StopFilter(result, stopwords);
+        return new TokenStreamComponents(source, result);
+      }
+
+      @Override
+      protected TokenStream normalize(String fieldName, TokenStream in) {
+        return new DecimalDigitFilter(new LowerCaseFilter(in));
+      }
+    };
+```
+
+To restore the 10.5 buffer cut points as well, subclass `ThaiTokenizer` and override `isSafeEnd(char)`
+so that it only accepts U+000A, U+000D, U+0085, U+2028 and U+2029.
 
 ## Migration from Lucene 10.4 to Lucene 10.5
 
@@ -239,6 +1047,9 @@ of nodes traversed but not collected, with a provided factor. The decay factor s
 values producing better recall using more graph exploration. This gives a better recall v/s latency tradeoff than before
 in most cases, while still providing a knob for advanced users to tune quality and performance if needed (using the
 `decay` factor).
+
+For Lucene 10.4 behavior, use `[Byte|Float]VectorSimilarityQuery.Explicit` (deprecated, and will be removed in a future
+release). For Lucene 10.5 behavior, use `[Byte|Float]VectorSimilarityQuery.Adaptive`.
 
 ## Migration from Lucene 9.x to Lucene 10.0
 
@@ -331,14 +1142,11 @@ These classes no longer take a `determinizeWorkLimit` and no longer determinize
 behind the scenes. It is the responsibility of the caller to call
 `Operations.determinize()` for DFA execution.
 
-### RegExp optional complement syntax has been removed (LUCENE-11)
+### RegExp optional complement syntax has been deprecated
 
-Support for the optional complement syntax (`~`) that was deprecated in Lucene 10
-has been removed. The `DEPRECATED_COMPLEMENT` flag and `REGEXP_DEPRECATED_COMPLEMENT`
-enum value are no longer available.
-
-Users should migrate to using *complement bracket expressions* (`[^...]`) instead.
-For example, `[^fo]` matches any character that is not an `f` or `o`.
+The optional complement syntax (`~`) is deprecated. Prefer complement bracket
+expressions (`[^...]`) instead. For example, `[^fo]` matches any character that
+is not an `f` or `o`.
 
 ### DocValuesFieldExistsQuery, NormsFieldExistsQuery and KnnVectorFieldExistsQuery removed in favor of FieldExistsQuery (LUCENE-10436)
 
